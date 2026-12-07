@@ -1,7 +1,7 @@
 """
 Steampipe MCP behind Google OAuth.
 
-Claude / ChatGPT  --HTTPS + OAuth-->  this FastMCP server  --stdio-->  @turbot/steampipe-mcp  -->  Steampipe  -->  AWS
+Claude / ChatGPT  --HTTPS + OAuth-->  this FastMCP server  --stdio-->  @turbot/steampipe-mcp  -->  Steampipe  -->  AWS / GCP
 """
 
 import logging
@@ -70,14 +70,18 @@ auth = GoogleProvider(
 # read-only SQL against the local Steampipe database, so there is no per-user
 # session state to leak, and we avoid starting Node on every tool call.
 backend_cmd = shlex.split(os.environ.get("BACKEND_CMD", "npx @turbot/steampipe-mcp"))
-# Pass only what the child needs (not the AWS or Google secrets).
+# Pass only what the child needs (not the AWS, GCP or Google secrets).
 child_env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME") or k.startswith("STEAMPIPE_")}
 backend = ProxyClient(StdioTransport(command=backend_cmd[0], args=backend_cmd[1:], env=child_env))
 shared_backend = backend.new()
 
 mcp = FastMCP(
-    "Steampipe AWS",
-    instructions="Query AWS resources with Steampipe SQL. Read-only.",
+    "Steampipe",
+    instructions=(
+        "Query AWS and GCP resources with Steampipe SQL. Read-only. "
+        "Unqualified aws_* / gcp_* tables span every configured account / project; "
+        "use a schema such as aws_prod or gcp_prod to target one."
+    ),
     auth=auth,
     providers=[ProxyProvider(lambda: shared_backend)],
     middleware=[AuthMiddleware(auth=allowed_user), AuditLog()],

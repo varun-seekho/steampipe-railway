@@ -31,8 +31,8 @@ ENV STEAMPIPE_UPDATE_CHECK=false \
     STEAMPIPE_TELEMETRY=none \
     PYTHONUNBUFFERED=1
 
-# Bake the AWS plugin into the image so boots are fast
-RUN steampipe plugin install aws
+# Bake the AWS and GCP plugins into the image so boots are fast
+RUN steampipe plugin install aws gcp
 
 COPY --chown=steampipe:steampipe start.sh server.py /home/steampipe/
 RUN chmod +x /home/steampipe/start.sh

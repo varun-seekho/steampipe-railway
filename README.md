@@ -1,13 +1,15 @@
 # Steampipe MCP on Railway, behind Google sign-in
 
-Teammates add one URL to Claude or ChatGPT, sign in with Google, and can query your AWS account in plain English. Only allowlisted, verified Google accounts get in, and every query is logged with the user's email.
+Teammates add one URL to Claude or ChatGPT, sign in with Google, and can query your AWS accounts and GCP projects in plain English. Only allowlisted, verified Google accounts get in, and every query is logged with the user's email.
 
 ```
 Claude / ChatGPT ──HTTPS + OAuth──▶ FastMCP (Google sign-in, allowlist, audit log)
                                         │ stdio
                                         ▼
-                                  steampipe-mcp ──▶ Steampipe (Postgres) ──▶ AWS APIs
+                                  steampipe-mcp ──▶ Steampipe (Postgres) ──▶ AWS / GCP APIs
 ```
+
+AWS and GCP are each optional; set up one or both. Skip section 1 if you only want GCP, or section 1g if you only want AWS.
 
 ## 1. AWS: certificate-based access (no IAM users, no access keys)
 
@@ -57,6 +59,31 @@ Pass `HubRoleArn` from 1b. Deploy the hub stack first, because IAM rejects a tru
 
 If some Steampipe tables return AccessDenied, add only the specific `Describe*/List*/Get*` actions they need to the template and update the stack(s).
 
+## 1g. GCP: read-only identity
+
+The server reads GCP with one identity that has read-only access to every project you list. It uses a single credentials file, passed in as `GCP_CREDENTIALS_B64`, which can be either:
+
+- **A service account key** (simplest). In a project you control, create a service account such as `steampipe-readonly`, then create a JSON key for it. This is a long-lived secret: rotate it periodically and delete old keys.
+- **A Workload Identity Federation config** (`type: external_account`, no key). Use this if you already have an identity provider GCP can trust. The AWS Roles Anywhere credentials in this container aren't wired into it, so federating from AWS needs extra work.
+
+**Grant access in each project** (or once on a folder / the organization):
+
+```
+gcloud projects add-iam-policy-binding <project-id> \
+  --member="serviceAccount:steampipe-readonly@<sa-project>.iam.gserviceaccount.com" \
+  --role="roles/viewer"
+```
+
+`roles/viewer` covers most tables. Add `roles/iam.securityReviewer` if you want IAM policy tables. Don't grant anything that can read data or secrets.
+
+**Enable the APIs** you want to query in each project. At minimum, Cloud Resource Manager (`cloudresourcemanager.googleapis.com`), then whichever you use: Compute, Cloud Storage, Cloud SQL Admin, Kubernetes Engine, BigQuery, IAM, and so on. A table whose API is disabled returns an error.
+
+**Encode the credentials for Railway:**
+
+```
+base64 -i key.json | tr -d '\n'
+```
+
 ## 2. Railway: create the service and get its URL
 
 1. Push this folder to a private GitHub repo.
@@ -81,13 +108,15 @@ The first deploy will fail until the variables below are set. That's expected.
 
 | Name | Value |
 |---|---|
-| `RA_CERT_B64` | printed by `make-certs.sh` |
-| `RA_KEY_B64` | printed by `make-certs.sh` |
-| `RA_TRUST_ANCHOR_ARN` | `TrustAnchorArn` output from 1b |
-| `RA_PROFILE_ARN` | `ProfileArn` output from 1b |
-| `RA_ROLE_ARN` | `HubRoleArn` output from 1b |
-| `AWS_ACCOUNTS` | `name=accountid` pairs, e.g. `prod=111111111111,staging=222222222222,dev=333333333333` |
-| `AWS_REGIONS` | the regions you use, e.g. `us-east-1,eu-west-1` (leave unset for all regions, much slower) |
+| `AWS_ACCOUNTS` | AWS only: `name=accountid` pairs, e.g. `prod=111111111111,staging=222222222222,dev=333333333333` |
+| `AWS_REGIONS` | AWS only: the regions you use, e.g. `us-east-1,eu-west-1` (leave unset for all regions, much slower) |
+| `RA_CERT_B64` | AWS only: printed by `make-certs.sh` |
+| `RA_KEY_B64` | AWS only: printed by `make-certs.sh` |
+| `RA_TRUST_ANCHOR_ARN` | AWS only: `TrustAnchorArn` output from 1b |
+| `RA_PROFILE_ARN` | AWS only: `ProfileArn` output from 1b |
+| `RA_ROLE_ARN` | AWS only: `HubRoleArn` output from 1b |
+| `GCP_PROJECTS` | GCP only: `name=project-id` pairs, e.g. `prod=seekho-prod,staging=seekho-staging` |
+| `GCP_CREDENTIALS_B64` | GCP only: base64 of the credentials JSON from 1g |
 | `GOOGLE_CLIENT_ID` | from step 3 |
 | `GOOGLE_CLIENT_SECRET` | from step 3 |
 | `PUBLIC_URL` | `https://<your-railway-domain>` (no trailing slash) |
@@ -95,29 +124,32 @@ The first deploy will fail until the variables below are set. That's expected.
 | `ALLOWED_EMAIL_DOMAINS` | e.g. `yourcompany.com` (comma-separated) |
 | `ALLOWED_EMAILS` | optional, specific addresses, e.g. `contractor@gmail.com` |
 
-At least one of `ALLOWED_EMAIL_DOMAINS` / `ALLOWED_EMAILS` is required; the server refuses to start without it. Never put `gmail.com` in the domain list.
+At least one of `AWS_ACCOUNTS` / `GCP_PROJECTS` is required, and the variables marked AWS only / GCP only are needed only when that cloud is on. At least one of `ALLOWED_EMAIL_DOMAINS` / `ALLOWED_EMAILS` is required; the server refuses to start without it. Never put `gmail.com` in the domain list.
 
-Redeploy. The logs should show the certificate expiry date, `Roles Anywhere OK.`, `Configured account aws_<name>` for each account, and end with Uvicorn running.
+Redeploy. For AWS the logs should show the certificate expiry date, `Roles Anywhere OK.` and `Configured account aws_<name>` for each account. For GCP they should show `GCP identity: ...`, `Configured project gcp_<name>` and, once Steampipe is up, `GCP OK: gcp_<name>` for each project (a `WARNING` line names any project it can't read). The logs end with Uvicorn running.
+
+To check the generated config without starting anything, run `DRY_RUN=1 sh start.sh` with the variables set.
 
 ## 5. Connect
 
 - **Claude:** Settings → Connectors → Add custom connector → `https://<your-railway-domain>/mcp`. Leave the advanced OAuth fields empty. On Team/Enterprise an owner adds it once for the org. Each person then clicks Connect, approves the consent page, and signs in with Google.
 - **ChatGPT:** add it as a custom MCP connector with OAuth (needs a plan/mode that allows custom connectors).
 
-Test: "Using Steampipe, list S3 buckets in every account and whether they block public access."
+Test: "Using Steampipe, list S3 buckets in every account and whether they block public access." or "Using Steampipe, list GCP compute instances in every project with their zone and status."
 
-## How querying works across accounts
+## How querying works across accounts and projects
 
 - Each account is its own schema: `aws_prod`, `aws_staging`, ... An aggregator named `aws` combines them all, and because it sorts first, plain table names (`aws_s3_bucket`) query **every account at once**.
 - Every row has an `account_id` column, so "group by account" questions just work.
 - To target one account, ask for it by name ("in prod only..."). The AI will use `aws_prod.aws_s3_bucket`.
 - Adding an account later: deploy the role there, add it to `AWS_ACCOUNTS`, redeploy.
+- GCP works the same way: each project is a schema (`gcp_prod`, ...), the `gcp` aggregator spans them all, and rows carry a `project` column. Adding a project: grant the identity `roles/viewer` there, enable its APIs, add it to `GCP_PROJECTS`, redeploy.
 
 ## Managing access
 
 - **Add someone:** add their email or domain to the variables, redeploy.
 - **Remove someone:** remove them and redeploy. Their next request is rejected.
-- **Audit:** Railway → service → Logs, filter for `audit`. Each line shows the user's email, tool and SQL. In AWS, CloudTrail shows the sessions as `SteampipeHub` / `steampipe-railway`.
+- **Audit:** Railway → service → Logs, filter for `audit`. Each line shows the user's email, tool and SQL. In AWS, CloudTrail shows the sessions as `SteampipeHub` / `steampipe-railway`. In GCP, Cloud Audit Logs show calls from the service account.
 
 ## Rotating the certificate (every 90 days)
 
@@ -128,7 +160,7 @@ The server stops working when the client certificate expires; the expiry date is
 
 Set a calendar reminder a week before expiry. Use `CERT_DAYS=180 sh make-certs.sh` if 90 days is too frequent.
 
-**Emergency cut-off:** disable the Roles Anywhere profile or trust anchor in the home account (IAM → Roles Anywhere). Access stops within the hour, when the current session expires.
+**Emergency cut-off:** disable the Roles Anywhere profile or trust anchor in the home account (IAM → Roles Anywhere). Access stops within the hour, when the current session expires. For GCP, disable or delete the service account key (or the service account); access stops at once.
 
 ## Notes
 
